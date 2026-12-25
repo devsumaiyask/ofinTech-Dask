@@ -10,6 +10,7 @@ Two modes share one code base:
 from __future__ import annotations
 
 import base64
+import json
 import logging
 import os
 import re
@@ -118,6 +119,34 @@ def _retry_after(name: str, default: tuple[int, int], lo: int, hi: int) -> tuple
     return clamped[0], clamped[1]
 
 
+def _trusted_publishers(name: str) -> dict[str, str]:
+    """Trusted agent-file publishers and their Ed25519 public keys (base64 or PEM), as JSON or ``Name=key`` pairs."""
+    raw = _env(name)
+    if not raw:
+        return {}
+    if raw.startswith("{"):
+        try:
+            parsed = json.loads(raw)
+        except ValueError as exc:
+            raise ConfigError(f"{name} must be valid JSON or comma-separated Publisher=key pairs.") from exc
+        if not isinstance(parsed, dict) or not all(isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip()
+                                                   for k, v in parsed.items()):
+            raise ConfigError(f"{name} JSON must map non-empty publisher names to public key strings.")
+        return {k.strip(): v.strip() for k, v in parsed.items()}
+    out: dict[str, str] = {}
+    for item in raw.split(","):
+        item = item.strip()
+        if not item:
+            continue
+        if "=" not in item:
+            raise ConfigError(f"{name} entries must be Publisher=public_key, not {item!r}.")
+        pub, key = item.split("=", 1)
+        if not pub.strip() or not key.strip():
+            raise ConfigError(f"{name} entries must have a non-empty publisher name and public key.")
+        out[pub.strip()] = key.strip()
+    return out
+
+
 # The range an operator may set each bound of the Agent Studio in (docs/agent-studio/14-deployment.md).
 STUDIO_TESTS_AT_ONCE = (1, 32)
 STUDIO_TESTS_KEPT = (1, 200)
@@ -169,6 +198,7 @@ class Settings:
     # DESK_TRUSTED_PROXIES: the proxies whose X-Forwarded-For names the client. Never "anyone": a header a client
     # writes itself would then decide the address every per-address limit counts and the audit log records.
     trusted_proxies: str = "127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10,fc00::/7"
+    studio_trusted_publishers: dict[str, str] = field(default_factory=dict)
 
     @property
     def is_desktop(self) -> bool:
@@ -188,136 +218,3 @@ class Settings:
 
 
 def _decode_key(raw: str) -> bytes:
-    try:
-        key = base64.urlsafe_b64decode(raw + "=" * (-len(raw) % 4))
-    except (ValueError, TypeError) as exc:  # pragma: no cover - defensive
-        raise ConfigError("DESK_MASTER_KEY must be base64 (32 bytes)") from exc
-    if len(key) != 32:
-        raise ConfigError("DESK_MASTER_KEY must decode to exactly 32 bytes")
-    return key
-
-
-def _secret(name: str) -> str:
-    """NAME or NAME_FILE (Docker secrets)."""
-    path = _env(name + "_FILE")
-    if path:
-        try:
-            return Path(path).read_text().strip()
-        except OSError as exc:
-            raise ConfigError(f"{name}_FILE points to a file that cannot be read") from exc
-    return _env(name)
-
-
-def storage_settings() -> dict[str, Any]:
-    kind = _env("DESK_STORAGE", "local").lower()
-    if kind not in {"local", "s3"}:
-        raise ConfigError("DESK_STORAGE must be 'local' or 's3'")
-    out: dict[str, Any] = {"kind": kind, "encrypt": _bool("DESK_STORAGE_ENCRYPTION", True),
-                           "allow_plaintext": _bool("DESK_STORAGE_ALLOW_PLAINTEXT", False)}
-    if kind == "s3":
-        endpoint = _env("DESK_S3_ENDPOINT")
-        out.update(endpoint=endpoint, bucket=_env("DESK_S3_BUCKET"), region=_env("DESK_S3_REGION", "us-east-1"),
-                   access_key=_secret("DESK_S3_ACCESS_KEY"), secret_key=_secret("DESK_S3_SECRET_KEY"),
-                   prefix=_env("DESK_S3_PREFIX"), path_style=_bool("DESK_S3_PATH_STYLE", bool(endpoint)),
-                   create_bucket=_bool("DESK_S3_CREATE_BUCKET", False), sse=_env("DESK_S3_SSE"))
-        if not out["bucket"] or not out["access_key"] or not out["secret_key"]:
-            raise ConfigError("DESK_STORAGE=s3 needs DESK_S3_BUCKET, DESK_S3_ACCESS_KEY and DESK_S3_SECRET_KEY")
-    return out
-
-
-def load_settings(env_overrides: dict[str, str] | None = None) -> Settings:
-    if env_overrides:
-        os.environ.update(env_overrides)
-    mode = _env("DESK_MODE", "desktop").lower()
-    if mode not in {"desktop", "server"}:
-        raise ConfigError("DESK_MODE must be 'desktop' or 'server'")
-
-    default_dir = Path.home() / ".ofintech-desk" if mode == "desktop" else Path("/var/lib/ofintech-desk")
-    data_dir = Path(_env("DESK_DATA_DIR") or default_dir).expanduser()
-
-    host = _env("DESK_HOST", "127.0.0.1")
-    if mode == "desktop" and host not in {"127.0.0.1", "localhost", "::1"}:
-        raise ConfigError("desktop mode only binds to the loopback interface")
-    port = int(_env("DESK_PORT", "0" if mode == "desktop" else "8700"))
-
-    raw_key = _secret("DESK_MASTER_KEY")  # or DESK_MASTER_KEY_FILE (a Docker secret)
-    dev = _bool("DESK_DEV", False)
-    if dev and mode == "server":
-        raise ConfigError("DESK_DEV is for development on one computer; remove it from a Team Server's settings.")
-    if raw_key:
-        master_key = _decode_key(raw_key)
-    elif dev:
-        # development only: a key stored next to the data, never used in a packaged build
-        key_file = data_dir / "dev-master.key"
-        data_dir.mkdir(parents=True, exist_ok=True)
-        if not key_file.exists():
-            key_file.write_text(base64.urlsafe_b64encode(secrets.token_bytes(32)).decode())
-            key_file.chmod(0o600)
-        master_key = _decode_key(key_file.read_text().strip())
-    else:
-        raise ConfigError(
-            "DESK_MASTER_KEY is required (32 random bytes, base64). The desktop app provides it "
-            "from the operating system's secure storage; on a server generate it with "
-            "`python -m desk_engine keygen`."
-        )
-
-    local_token = _env("DESK_LOCAL_TOKEN")
-    if mode == "desktop" and len(local_token) < 32:
-        if dev:
-            local_token = local_token or "dev-local-token-" + "0" * 32
-        else:
-            raise ConfigError("DESK_LOCAL_TOKEN (32+ characters) is required in desktop mode")
-
-    public_url = _env("DESK_PUBLIC_URL")
-    if not public_url:
-        if mode == "server":
-            raise ConfigError("DESK_PUBLIC_URL is required in server mode, e.g. https://desk.example.com")
-    elif mode == "server" and not public_url.startswith("https://") and not _bool("DESK_ALLOW_HTTP", False):
-        raise ConfigError("DESK_PUBLIC_URL must be an https:// address on a Team Server (session cookies are Secure). "
-                          "Set DESK_ALLOW_HTTP=true only for a test install on a private network.")
-        public_url = ""  # filled in by the app once the port is known
-
-    site_url = _env("DESK_SITE_URL").strip().rstrip("/")
-    if site_url and not re.match(r"^https?://[^/\s]+$", site_url):
-        raise ConfigError("DESK_SITE_URL is the origin of the public website, e.g. https://ofintech.ai")
-    if site_url and mode == "server" and not site_url.startswith("https://") and not _bool("DESK_ALLOW_HTTP", False):
-        raise ConfigError("DESK_SITE_URL must be an https:// address on a Team Server")
-
-    ui = _env("DESK_UI_DIR")
-    ui_dir = Path(ui) if ui else None
-
-    return Settings(
-        mode=mode,
-        data_dir=data_dir,
-        host=host,
-        port=port,
-        public_url=public_url,
-        site_url=site_url,
-        master_key=master_key,
-        local_token=local_token,
-        open_signup=_bool("DESK_OPEN_SIGNUP", False),
-        allow_stdio_mcp=_bool("DESK_ALLOW_STDIO_MCP", mode == "desktop"),
-        allow_private_network_urls=_bool("DESK_ALLOW_PRIVATE_URLS", mode == "desktop"),
-        ui_dir=ui_dir,
-        session_hours=_hours("DESK_SESSION_HOURS", 12, mode, 1, 24),
-        admin_session_hours=_hours("DESK_ADMIN_SESSION_HOURS", 8, mode, 1, 24),
-        reauth_minutes=max(1, min(60, _minutes_or_days("DESK_REAUTH_MINUTES", "10") or 10)),
-        session_idle_minutes=_idle_minutes(_minutes_or_days("DESK_SESSION_IDLE_MINUTES", "30"), mode),
-        max_upload_mb=int(_env("DESK_MAX_UPLOAD_MB", "25")),
-        knowledge_cache_mb=int(_env("DESK_KNOWLEDGE_CACHE_MB", "512")),
-        whatsapp_graph_version=_env("DESK_WHATSAPP_GRAPH_VERSION", "v26.0"),
-        log_level=_env("DESK_LOG_LEVEL", "info"),
-        storage=storage_settings(),
-        sealed=_bool("DESK_SEALED", False),
-        agents_stopped=_bool("DESK_AGENTS_STOPPED", False),
-        egress_allow=tuple(h.strip().lower() for h in _env("DESK_EGRESS_ALLOW", "").split(",") if h.strip()),
-        studio_tests_at_once=_bounded("DESK_STUDIO_TESTS_AT_ONCE", Settings.studio_tests_at_once,
-                                      *STUDIO_TESTS_AT_ONCE),
-        studio_tests_kept=_bounded("DESK_STUDIO_TESTS_KEPT", Settings.studio_tests_kept, *STUDIO_TESTS_KEPT),
-        studio_run_seconds=_bounded("DESK_STUDIO_RUN_SECONDS", Settings.studio_run_seconds, *STUDIO_RUN_SECONDS),
-        studio_test_seconds=_bounded("DESK_STUDIO_TEST_SECONDS", Settings.studio_test_seconds, *STUDIO_TEST_SECONDS),
-        studio_retry_after=_retry_after("DESK_STUDIO_RETRY_AFTER", Settings.studio_retry_after, *STUDIO_RETRY_AFTER),
-        studio_team_steps_at_once=_bounded("DESK_STUDIO_TEAM_STEPS_AT_ONCE", Settings.studio_team_steps_at_once,
-                                           *STUDIO_TEAM_STEPS_AT_ONCE),
-        trusted_proxies=_env("DESK_TRUSTED_PROXIES", "") or Settings.trusted_proxies,
-    )
