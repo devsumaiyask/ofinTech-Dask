@@ -13,8 +13,9 @@ one is opened as a draft, what arrives ticked is decided by ``portable.draft`` f
 what only reads the workspace's own data or calculates. A file the Desk cannot read is not listed and is named in
 ``refused``, so that a build that carries one is found by a test and not by a person.
 
-No file is signed, and no entry says that it is: ``signature`` is ``"none"`` for every entry, and is in the answer
-so that an interface has one place to say so. Who a file says published it is that file's own word.
+A catalog entry's ``signature`` is ``"verified"`` only when the file carries a valid signature from a public key
+trusted by the Desk administrator for ``about.publisher``; otherwise it is ``"none"``, ``"untrusted"``, or
+``"invalid"``.
 """
 
 from __future__ import annotations
@@ -38,7 +39,7 @@ log = logging.getLogger("desk.studio.catalog")
 DIR = Path(__file__).resolve().parent / "catalog"
 PUBLISHER = "OfinTech"                 # who wrote the five templates the Desk was built with
 BUILT_IN, FILE = "built_in", "file"   # where an entry is from
-UNSIGNED = "none"
+UNSIGNED = portable.UNSIGNED
 
 # The category of each of the five built-in templates. A file says its own, in ``about``.
 BUILT_IN_CATEGORY = {"accounts_receivable": "accounts_receivable", "duplicate_payments": "accounts_payable",
@@ -105,8 +106,9 @@ def _from_file(engine: Engine, document: dict[str, Any], lang: str) -> dict[str,
     config, _ = portable.checked(document, shown)
     abilities, unknown = _abilities(engine, config.abilities, lang)
     stored = config.stored()
+    sig_status = portable.verify_signature(document, engine.settings.studio_trusted_publishers)
     return {"id": about["id"], "source": FILE, "category": about["category"], "publisher": about["publisher"],
-            "version": about["version"], "languages": written, "language": shown, "signature": UNSIGNED,
+            "version": about["version"], "languages": written, "language": shown, "signature": sig_status,
             "name": config.name, "description": config.description, "responsibilities": config.responsibilities,
             "instructions": config.instructions, "abilities": abilities, "asks_first": [], "unknown": unknown,
             "knowledge": list(config.knowledge), "schedule": stored["schedule"]}
@@ -130,10 +132,12 @@ def draft(engine: Engine, workspace: dict[str, Any], user_id: str, entry_id: str
     lang = language(lang)
     if entry_id in templates.IDS:
         out = templates.draft(engine, workspace, user_id, entry_id, lang)
-        return out | {"catalog": {"id": entry_id, "source": BUILT_IN, "publisher": PUBLISHER, "version": VERSION}}
+        return out | {"catalog": {"id": entry_id, "source": BUILT_IN, "publisher": PUBLISHER, "version": VERSION,
+                                  "signature": UNSIGNED}}
     document = dict(_read(folder)[0]).get(entry_id)
     if document is None:
         raise NotFound("There is no such entry in the catalog.")
     about = portable.described(document) or {}
     out = portable.draft(engine, workspace, user_id, document, lang)
-    return out | {"catalog": {"id": entry_id, "source": FILE, "publisher": about["publisher"], "version": about["version"]}}
+    return out | {"catalog": {"id": entry_id, "source": FILE, "publisher": about["publisher"], "version": about["version"],
+                              "signature": out["signature"]}}
