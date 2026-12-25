@@ -25,7 +25,8 @@ A file in a catalog (``catalog.py``) holds two more parts, and any file may: ``a
 ten categories, who published it, and the language its words are written in) and ``translations`` (its name, what
 it is for, its responsibilities and its rules in other languages of the interface). Both are words and names and
 are checked as such. Neither is written when an agent is taken out: an agent of a workspace is not a catalog's
-entry. Who a file says published it is the file's own word; no file is signed.
+entry. A file may also carry a ``signature`` over its canonical contents; the Desk says ``"Signed by {publisher}"``
+only when the signature verifies against a public key trusted by the Desk administrator.
 
 Reading a file gives a draft in the shape of a draft proposed from a sentence (``propose.py``), so the builder opens
 it like one. Nothing is saved and nothing is switched on. What the draft may do is decided here, for this person in
@@ -41,11 +42,16 @@ this workspace, and never by the file:
 
 from __future__ import annotations
 
+import base64
+from collections.abc import Mapping
 import hashlib
 import json
 import re
 from typing import TYPE_CHECKING, Annotated, Any, Literal
 
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import serialization
+from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from ..errors import Invalid
@@ -64,8 +70,14 @@ FILE_CHARS = 200_000                 # what a file may be at most, written as JS
 NAME_PART = 60                       # how much of an agent's name its file is called by
 NAMES_SHOWN = 20
 
+UNSIGNED = "none"
+SIGNED_VERIFIED = "verified"
+SIGNED_UNTRUSTED = "untrusted"
+SIGNED_INVALID = "invalid"
+SIGNATURE_STATUSES = (UNSIGNED, SIGNED_VERIFIED, SIGNED_UNTRUSTED, SIGNED_INVALID)
+
 # What a file holds, and nothing else. A field that is not named here is refused, with the whole file.
-TOP = ("format", "format_version", "config", "about", "translations")
+TOP = ("format", "format_version", "config", "about", "translations", "signature")
 WORDS = ("name", "description", "responsibilities", "instructions")      # what a translation holds, and nothing else
 PUBLISHER_CHARS = 80
 # What a catalog sorts its entries by (``catalog.py``). The interface has a name for each in its four languages.
@@ -139,216 +151,28 @@ def file_name(name: str) -> str:
     return ("-".join(kept.split())[:NAME_PART].rstrip("-") or "agent") + SUFFIX
 
 
+def canonical_bytes(document: Any) -> bytes:
+    """Canonical UTF-8 JSON bytes of a file's signed payload (everything except ``signature``)."""
+    payload = {key: value for key, value in document.items() if key != "signature"} if isinstance(document, dict) else document
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
 def digest(document: Any) -> str:
     """A file's fingerprint, as the audit record keeps it: of what it says, whatever order its fields are written in."""
-    return hashlib.sha256(json.dumps(document, sort_keys=True, separators=(",", ":")).encode("ascii")).hexdigest()
+    return hashlib.sha256(canonical_bytes(document)).hexdigest()
 
 
-# -- bringing one in ----------------------------------------------------------------------------------------------------
-def _plain(name: Any) -> str:
-    """A field's name as it may be said back: a file's own field names are somebody else's text."""
-    return _NOT_A_NAME.sub("?", str(name))[:80]
+def _load_ed25519_public_key(raw: str) -> Ed25519PublicKey:
+    text = raw.strip()
+    if text.startswith("-----BEGIN "):
+        loaded = serialization.load_pem_public_key(text.encode("utf-8"))
+        if not isinstance(loaded, Ed25519PublicKey):
+            raise ValueError("not an Ed25519 public key")
+        return loaded
+    padded = text + "=" * (-len(text) % 4)
+    key_bytes = base64.urlsafe_b64decode(padded)
+    return Ed25519PublicKey.from_public_bytes(key_bytes)
 
 
-def _not_one() -> Invalid:
-    return Invalid("This is not an agent's file.", code="agent_file_not_one")
-
-
-def _fields(names: list[str]) -> Invalid:
-    return Invalid("This file holds something an agent's file never holds, so none of it was read.", code="agent_file_fields",
-                   details=[{"field": name, "message": "not a part of an agent's file"} for name in sorted(names)[:NAMES_SHOWN]])
-
-
-def _newer() -> Invalid:
-    return Invalid("This file was written by a newer Desk, in a form this one does not read. Update this Desk, or ask "
-                   "for the file again from a Desk of this version.", code="agent_file_newer")
-
-
-def _whole(value: Any) -> int | None:
-    return value if isinstance(value, int) and not isinstance(value, bool) and value >= 1 else None
-
-
-def _invalid(details: list[dict[str, str]]) -> Invalid:
-    return Invalid("Some of this file cannot be kept as an agent, so none of it was read.", code="agent_file_invalid",
-                   details=details[:NAMES_SHOWN])
-
-
-def described(document: Any) -> dict[str, Any] | None:
-    """What a file says of itself (``about``), or nothing when it says nothing. Refused when it is not what a file
-    may say of itself."""
-    held = document.get("about") if isinstance(document, dict) else None
-    if held is None:
-        return None
-    if not isinstance(held, dict):
-        raise _invalid([{"field": "about", "message": "what a file says of itself is an object"}])
-    try:
-        return About.model_validate(held).model_dump(mode="json")
-    except ValidationError as exc:
-        raise _invalid([{"field": "about." + ".".join(_plain(part) for part in err["loc"]), "message": err["msg"]}
-                        for err in exc.errors(include_url=False)]) from exc
-
-
-def languages(document: Any) -> list[str]:
-    """The languages a file's words are written in: the one of its configuration first, then its translations."""
-    about = described(document) or {}
-    base = about.get("language", "en")
-    held = document.get("translations") if isinstance(document, dict) else None
-    return [base, *(lang for lang in LANGUAGES if lang != base and isinstance(held, dict) and lang in held)]
-
-
-def checked(document: Any, lang: str | None = None) -> tuple[AgentConfig, int]:
-    """What a file says, as a configuration, and how many characters nobody can see were taken out of its words.
-    With ``lang``, its words are those of that translation where the file has one. Refused as a whole when it is not
-    a file of this format, or holds anything such a file never holds, in any of its languages."""
-    if not isinstance(document, dict) or document.get("format") != FORMAT:
-        raise _not_one()
-    version = _whole(document.get("format_version"))
-    if version is None:
-        raise _not_one()
-    if version > FORMAT_VERSION:
-        raise _newer()
-    try:
-        size = len(json.dumps(document, ensure_ascii=False))          # as it is written, in whatever script
-    except (RecursionError, TypeError, ValueError) as exc:
-        raise _not_one() from exc
-    if size > FILE_CHARS:
-        raise Invalid(f"An agent's file is at most {FILE_CHARS:,} characters, and this one is larger.", code="agent_file_large")
-    unknown = [_plain(key) for key in document if key not in TOP]
-    if unknown:
-        raise _fields(unknown)
-    held = document.get("config")
-    if not isinstance(held, dict):
-        raise _not_one()
-    if "team" in held:
-        raise Invalid("A team is not brought in from a file: its plan names agents of the workspace it was made in.",
-                      code="agent_file_team")
-    unknown = ["config." + _plain(key) for key in held if key not in CARRIED]
-    schedule = held.get("schedule")
-    if isinstance(schedule, dict):
-        unknown += ["config.schedule." + _plain(key) for key in schedule if key not in TIMETABLE]
-    if unknown:
-        raise _fields(unknown)
-    schema = _whole(held.get("schema_version"))
-    if schema is not None and schema > SCHEMA_VERSION:
-        raise _newer()
-    if schema is None:
-        raise _invalid([{"field": "config.schema_version", "message": "a file says which schema its configuration is written in"}])
-    about = described(document) or {}
-    translations = document.get("translations", {})
-    if not isinstance(translations, dict):
-        raise _invalid([{"field": "translations", "message": "translations are an object, by language"}])
-    unknown = ["translations." + _plain(key) for key in translations
-               if key not in LANGUAGES or key == about.get("language", "en")]
-    unknown += [f"translations.{key}.{_plain(part)}" for key, said in translations.items() if isinstance(said, dict)
-                for part in said if part not in WORDS]
-    if unknown:
-        raise _fields(unknown)
-    hidden = 0
-    read: dict[str, AgentConfig] = {}
-    # every language of a file is held to the rules, whichever one is asked for: a file is refused or read whole
-    for key, said in [("", held), *translations.items()]:
-        if not isinstance(said, dict) or (key and not said.get("name")):
-            raise _invalid([{"field": f"translations.{key}", "message": "a translation holds the agent's words, with its name"}])
-        texts = [said.get("name"), said.get("description"), said.get("instructions")]
-        duties = said.get("responsibilities")
-        texts += duties if isinstance(duties, list) else []
-        hidden += sum(unseen(text) for text in texts if isinstance(text, str))
-        where = f"translations.{key}." if key else "config."
-        try:
-            read[key] = AgentConfig.model_validate(held | {part: said[part] for part in WORDS if part in said} if key else held)
-        except ValidationError as exc:
-            raise _invalid([{"field": where + ".".join(_plain(part) for part in err["loc"]), "message": err["msg"]}
-                            for err in exc.errors(include_url=False)]) from exc
-    return read.get(lang or "", read[""]), hidden
-
-
-def draft(engine: Engine, workspace: dict[str, Any], user_id: str, document: Any, lang: str | None = None) -> dict[str, Any]:
-    """A file as a draft for this person in this workspace, with what it leaves for them to decide. Saves nothing.
-    Its words are those of ``lang`` where the file has them, and of its own language otherwise.
-
-    The answer has the shape of a draft proposed from a sentence (``propose.py``), so the builder opens both alike."""
-    config, hidden = checked(document, lang)
-    about = described(document)
-    kinds = {name: kind(tool) for name, tool in ability_tools(engine).items()}
-    usable = engine.studio.live(workspace, user_id).abilities
-    ticked: list[str] = []
-    not_yet: list[str] = []
-    to_choose: list[str] = []
-    not_usable: list[str] = []
-    unknown: list[str] = []
-    for name in config.abilities:
-        if name not in kinds:
-            unknown.append(name)
-            continue
-        state = usable.get(name, "unknown_ability")
-        if state is not None and state != "not_available":
-            not_usable.append(name)                      # a role too low, switched off here, or sealed
-        elif kinds[name] in TICKED_KINDS:
-            ticked.append(name)
-            if state is not None:
-                not_yet.append(name)                     # ticked, with nothing to work on here yet
-        else:
-            to_choose.append(name)
-    on = {skill["name"] for skill in enabled_index(engine, workspace["id"])}
-    not_here = [name for name in config.knowledge if name not in on]
-    kept = AgentConfig.model_validate(config.stored() | {"abilities": ticked,
-                                                         "knowledge": [name for name in config.knowledge if name in on]})
-    questions: list[dict[str, Any]] = [{"code": "check_abilities", "step": ABILITIES, "names": ticked}] if ticked \
-        else [{"code": "choose_abilities", "step": ABILITIES}]
-    if not_yet:
-        questions.append({"code": "abilities_not_yet", "step": ABILITIES, "names": not_yet})
-    if to_choose:
-        questions.append({"code": "abilities_to_choose", "step": ABILITIES, "names": to_choose})
-    if not_usable:
-        questions.append({"code": "abilities_not_usable", "step": ABILITIES, "names": not_usable})
-    if unknown:
-        questions.append({"code": "file_abilities_unknown", "step": ABILITIES, "names": unknown[:NAMES_SHOWN],
-                          "count": len(unknown)})
-    if not_here:
-        questions.append({"code": "file_knowledge_not_here", "step": HOW, "names": not_here})
-    questions.append({"code": "check_timetable" if isinstance(kept.schedule, Timetable) else "no_timetable", "step": WHEN})
-    if hidden:
-        questions.append({"code": "file_hidden_removed", "step": JOB, "count": hidden})
-    return {"config": kept.stored(), "questions": questions, "ignored": [], "source": "file", "why_rules": None,
-            # what the file says of itself, as its own word, and the language its words were taken in
-            "about": about, "language": lang if lang in languages(document) else languages(document)[0]}
-
-
-# -- the format as a JSON Schema ------------------------------------------------------------------------------------------
-def json_schema() -> dict[str, Any]:
-    """The format of an agent's file as a JSON Schema (draft 2020-12), made from the same models ``checked`` reads a
-    file with. It is what the developer SDK ships (``sdk/agent-studio/schemas/v1/agent-file.schema.json``), and the
-    engine's suite compares the two. It says the shape of a file; the words themselves, a timetable's expression and
-    which abilities exist are checked when a Desk reads it."""
-    whole = AgentConfig.model_json_schema(mode="validation")
-    defs = whole.get("$defs", {})
-    timetable = json.loads(json.dumps(defs["Timetable"]))
-    timetable["properties"] = {key: value for key, value in timetable["properties"].items() if key in TIMETABLE}
-    timetable["additionalProperties"] = False
-    kept_defs = {"Manual": defs["Manual"] | {"additionalProperties": False}, "Timetable": timetable,
-                 "MemoryUse": defs["MemoryUse"] | {"additionalProperties": False}}
-    carried = {key: whole["properties"][key] for key in CARRIED}
-    configuration = {"type": "object", "title": "The part of an agent's configuration a file carries",
-                     "properties": carried, "required": ["schema_version", "name"], "additionalProperties": False}
-    translation = {"type": "object", "properties": {key: whole["properties"][key] for key in WORDS}, "required": ["name"],
-                   "additionalProperties": False}
-    about = About.model_json_schema(mode="validation")
-    about.pop("description", None)
-    about["additionalProperties"] = False
-    return {
-        "$schema": "https://json-schema.org/draft/2020-12/schema",
-        "title": "An OfinTech Desk agent's file",
-        "description": f"Format {FORMAT}, version {FORMAT_VERSION}. Data only: nothing in a file is run.",
-        "type": "object",
-        "properties": {
-            "format": {"const": FORMAT},
-            "format_version": {"type": "integer", "minimum": 1, "maximum": FORMAT_VERSION},
-            "config": configuration,
-            "about": about,
-            "translations": {"type": "object", "propertyNames": {"enum": list(LANGUAGES)},
-                             "additionalProperties": translation},
-        },
-        "required": ["format", "format_version", "config"],
-        "additionalProperties": False,
-        "$defs": kept_defs,
-    }
+def verify_signature(document: Any, trusted_publishers: Mapping[str, str] | None = None) -> str:
+    """Check a file's ``signature`` against the Desk's trusted publishers.
